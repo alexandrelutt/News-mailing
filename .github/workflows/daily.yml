@@ -1,0 +1,42 @@
+name: Daily news
+on:
+  schedule:
+    - cron: '17 7 * * *'
+      timezone: 'Europe/Paris'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-news
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - run: bash setup.sh
+      # Remembers which articles were already sent
+      - uses: actions/cache/restore@v6
+        with:
+          path: sent_links.txt
+          key: sent-links-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sent-links-
+      - name: Send the digest
+        run: |
+          printf '%s\n' "$RECIPIENTS" > recipients.txt
+          python main.py
+        env:
+          RECIPIENTS: ${{ secrets.RECIPIENTS }}
+          GMAIL_ADRESS: ${{ secrets.GMAIL_ADRESS }}
+          GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
+      - uses: actions/cache/save@v6
+        if: hashFiles('sent_links.txt') != ''
+        with:
+          path: sent_links.txt
+          key: sent-links-${{ github.run_id }}-${{ github.run_attempt }}
