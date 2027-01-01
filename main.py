@@ -56,6 +56,8 @@ NBR_CANDIDATES = 5 # articles tried per source and category
 # Measured on real articles: 0.31 to 0.50 for the same story, 0.23 at most otherwise.
 SAME_STORY_THRESHOLD = 0.28
 
+# True as long as sentences are copied from the articles and chosen by word statistics
+AI_TAG = "[Aucune IA n'a été utilisée pour générer ces résumés]"
 DIGEST_NOTE = ('Extraits des articles originaux : certaines phrases sont omises. Les passages entre « » sont des propos '
                "ou des titres cités par l'article.")
 # Cookie notices and links to other articles found among the paragraphs
@@ -440,9 +442,10 @@ def get_email_contents(subject, articles, failed, note=UNSUBSCRIBE_NOTE):
     warning = 'Source(s) indisponible(s) aujourd\'hui : ' + ', '.join(failed) if failed else ''
 
     separator = '\n\n' + '-'*72 + '\n\n'
-    plain = separator.join(filter(None, [DIGEST_NOTE, *map(get_plain_article, articles), warning, note]))
+    plain = separator.join(filter(None, [f'{AI_TAG} {DIGEST_NOTE}', *map(get_plain_article, articles), warning, note]))
 
     body = (f'<h1 style="font-size:22px;margin:0 0 8px">{html.escape(subject)}</h1>'
+            f'<p style="font-size:14px;font-weight:bold;color:#1e6b3a;margin:0 0 6px">{AI_TAG}</p>'
             f'<p style="font-size:13px;color:#666666;margin:0">{DIGEST_NOTE}</p>'
             + ''.join(map(get_html_article, articles)))
     if warning:
