@@ -1,5 +1,7 @@
 articles/
 summaries/
 venv/
-.DS_Store/
 .DS_Store
+.env
+recipients.txt
+sent_links.txt

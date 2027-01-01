@@ -1,7 +1,5 @@
-mkdir articles
-mkdir summaries
+mkdir -p articles summaries
 
-pip install -r requirements.txt
+python -m pip install -r requirements.txt || exit 1
 
-python -m nltk.downloader wordnet
-python -m nltk.downloader corpora
+python -m nltk.downloader wordnet stopwords punkt_tab

@@ -1,4 +1,5 @@
 import os
+import re
 import string
 import math
 import nltk
@@ -12,10 +13,13 @@ logger = logging.getLogger(__name__)
 
 from bs4 import BeautifulSoup
 from datetime import date
+from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from email.message import EmailMessage
 from sklearn.feature_extraction.text import TfidfVectorizer
 from nltk.corpus import stopwords
+
+SENT_LINKS_FILE = 'sent_links.txt'
 
 def get_preprocessed(text):
     text = text.lower()
@@ -35,12 +39,12 @@ def get_average_tfid_value(X_i):
         if X_i[j] != 0:
             sum += X_i[j]
             n += 1
-    return sum/n
+    return sum/n if n else 0
 
 def get_sentence_treshold(weights, treshold):
     sorted_weights = sorted(weights, reverse=True)
     proportion = treshold*len(weights)
-    first_ok_idx = math.ceil(proportion)
+    first_ok_idx = min(math.ceil(proportion), len(weights) - 1)
     optimal_weight = sorted_weights[first_ok_idx]
     return optimal_weight
 
@@ -57,11 +61,11 @@ def get_article_from_filename(link):
     soup = BeautifulSoup(webpage, 'html.parser')
 
     title = soup.find_all("title")[0].get_text()
-    filename = '_'.join(title.split(' '))
+    filename = re.sub(r'[^\w-]+', '_', title).strip('_')[:80]
     return filename, title, soup
 
 def save_article(filename, title, link, soup):
-    f = open('articles/' + filename + '.txt', 'w')
+    f = open('articles/' + filename + '.txt', 'w', encoding='utf-8')
 
     f.writelines(title + '\n')
     f.writelines(link + '\n\n')
@@ -81,7 +85,7 @@ def get_and_save_article(link):
     return title, filename 
 
 def get_raw_text_from(filename):
-    document = open('articles/' + filename + '.txt', 'r')
+    document = open('articles/' + filename + '.txt', 'r', encoding='utf-8')
     text = document.read()
     document.close()
     return text
@@ -102,7 +106,7 @@ def get_summary(text):
     return summary
 
 def save_summary(filename, summary):
-    f = open('summaries/' + filename + '_summarized.txt', 'w')
+    f = open('summaries/' + filename + '_summarized.txt', 'w', encoding='utf-8')
     f.writelines(summary)
     f.close()
 
@@ -119,19 +123,38 @@ def get_summary_from_article(filename, title):
 
     return summary
 
-def get_links_from_main_url(url):
-    page = requests.get(url)
-    soup = BeautifulSoup(page.text, "html.parser")
+def get_sent_links():
+    if not os.path.exists(SENT_LINKS_FILE):
+        return []
+    with open(SENT_LINKS_FILE, encoding='utf-8') as f:
+        return [line.strip() for line in f if line.strip()]
 
-    clean_link_list = []
-    for link in soup.find_all('a'):
-        ref = link.get('href')
-        if ref:
-            if 'https://www.20minutes.fr/monde/' in ref and str(datetime.date.today().year) in ref:
-                if not 'direct' in link.get('href'):
-                    clean_link_list.append(link.get('href'))
+def save_sent_links(links):
+    with open(SENT_LINKS_FILE, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(links[-500:]) + '\n')
 
-    return clean_link_list[:nbr_articles]
+def get_links_from_main_url(url, sent_links=(), days=3):
+    page = requests.get(url, timeout=10)
+    page.raise_for_status()
+    soup = BeautifulSoup(page.text, 'html.parser')
+    oldest = date.today() - datetime.timedelta(days=days)
+
+    found_dated_link = False
+    links = []
+    for a in soup.find_all('a', href=True):
+        link = urljoin(url, a['href']).split('#')[0].split('?')[0]
+        match = re.search(r'20minutes\.fr/monde/.*?(20\d{6})-', link)
+        if not match:
+            continue
+        found_dated_link = True
+        if 'direct' in link or link in links or link in sent_links:
+            continue
+        if datetime.datetime.strptime(match.group(1), '%Y%m%d').date() >= oldest:
+            links.append(link)
+
+    if not found_dated_link:
+        raise RuntimeError('No dated article link found: the site may have changed or blocked the request')
+    return links[:nbr_articles]
 
 def get_today_date():
     today = date.today()
@@ -152,16 +175,23 @@ def get_subject():
     return subject
 
 def get_content(links):
-    content = ''
+    summaries = []
+    used_links = []
 
     for link in links:
-        title, filename = get_and_save_article(link)
-        summary = get_summary_from_article(filename, title)
-        content += summary + '\n\n------------------------------------------------------------------------\n\n'
+        try:
+            title, filename = get_and_save_article(link)
+            summaries.append(get_summary_from_article(filename, title))
+            used_links.append(link)
+        except ValueError:
+            # No usable text (video, paywall...): remember it so it is not retried
+            logger.warning(f'No text to summarize in {link}')
+            used_links.append(link)
+        except Exception:
+            logger.exception(f'Skipping article {link}')
 
-    content = content[:-6]
-
-    return content
+    separator = '\n\n' + '-'*72 + '\n\n'
+    return separator.join(summaries), used_links
 
 def send_email(recipient_email_adress, subject, content):
     email_address = os.environ.get("GMAIL_ADRESS")
@@ -176,13 +206,11 @@ def send_email(recipient_email_adress, subject, content):
     with smtplib.SMTP_SSL('smtp.gmail.com', 465) as smtp:
         smtp.login(email_address, email_password)
         smtp.send_message(msg)
-        logger.info(f'Email succesfully sent to {recipient_email_adress}!')
+        logger.info('Email succesfully sent!')
 
 def get_recipient_email_adresses():
-    with open('short_recipients.txt') as f:
-        lines = f.readlines()
-    recipient_email_adresses = [line[:-2] for line in lines]
-    return recipient_email_adresses
+    with open('recipients.txt') as f:
+        return [line.strip().rstrip(',') for line in f if line.strip()]
 
 def send_all_emails(subject, content):
     recipient_email_adresses = get_recipient_email_adresses()
@@ -191,20 +219,28 @@ def send_all_emails(subject, content):
         send_email(recipient_email_adress, subject, content)
 
 def process():
+    logger.info(f'Running project on {get_short_today_date()}...')
+
     url = 'https://www.20minutes.fr/actu-generale'
-    links = get_links_from_main_url(url)
-    subject = get_subject()
-    content = get_content(links)
+    sent_links = get_sent_links()
+    links = get_links_from_main_url(url, sent_links)
+    if not links:
+        logger.info('No new article, no email sent')
+        return
 
-    date = get_short_today_date()
-    logger.info(f'Running project on {date}...')
+    content, used_links = get_content(links)
+    if not used_links:
+        raise RuntimeError('None of the articles could be fetched')
 
-    send_all_emails(subject, content)
-
-    logger.info('------------------------------------------------------------------------')
+    if content:
+        send_all_emails(get_subject(), content)
+    else:
+        logger.info('No article with usable text, no email sent')
+    save_sent_links(sent_links + used_links)
 
 if __name__ == "__main__" :
     load_dotenv()
+    logging.basicConfig(level=logging.INFO)
 
     months = ['Janvier', 'Février',
               'Mars', 'Avril',

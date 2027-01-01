@@ -10,7 +10,7 @@ To get started, follow these steps:
 
    ```bash
    git clone https://github.com/alexandrelutt/News-mailing
-   cd News
+   cd News-mailing
    ```
 
 2. **Create a virtual environment (recommended):**
@@ -20,14 +20,18 @@ To get started, follow these steps:
    source venv/bin/activate
    ```
 
-3. **Install dependencies** (You may want to define your recipients_list.txt file and your GMail credentials in a .env file at that point)
+3. **Install dependencies** (then list your recipients in `recipients.txt`, one address per line, and put `GMAIL_ADRESS` and `GMAIL_PASSWORD` in a `.env` file)
 
    ```bash
-   . setup.sh
+   bash setup.sh
    ```
 
-4. **Run the script** (I personnaly use Cron jobs to ensure the daily scheduling)
+4. **Run the script** (it sends the emails immediately)
 
    ```bash
    python3 main.py
    ```
+
+## Daily run
+
+`.github/workflows/daily.yml` sends the digest every day at 7:17 (Paris time) with GitHub Actions. It needs three repository secrets: `RECIPIENTS` (one address per line), `GMAIL_ADRESS` and `GMAIL_PASSWORD`.
