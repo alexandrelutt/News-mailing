@@ -1,7 +1,7 @@
 name: Daily news
 on:
   schedule:
-    - cron: '17 7 * * *'
+    - cron: '0 9 * * *'
       timezone: 'Europe/Paris'
   workflow_dispatch:
 

@@ -34,4 +34,4 @@ To get started, follow these steps:
 
 ## Daily run
 
-`.github/workflows/daily.yml` sends the digest every day at 7:17 (Paris time) with GitHub Actions. It needs three repository secrets: `RECIPIENTS` (one address per line), `GMAIL_ADDRESS` and `GMAIL_PASSWORD`.
+`.github/workflows/daily.yml` sends the digest every day at 9:00 (Paris time) with GitHub Actions. It needs three repository secrets: `RECIPIENTS` (one address per line), `GMAIL_ADDRESS` and `GMAIL_PASSWORD`.
