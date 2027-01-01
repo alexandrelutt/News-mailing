@@ -1,6 +1,6 @@
 # News-mailing
 
-This project aims to create a system that sends daily news digests via email.
+This project aims to create a system that sends daily news digests via email. Articles come from 20 Minutes (world news) and The Conversation (international section).
 
 ## Installation
 
