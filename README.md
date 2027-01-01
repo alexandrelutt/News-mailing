@@ -20,7 +20,7 @@ To get started, follow these steps:
    source venv/bin/activate
    ```
 
-3. **Install dependencies** (then list your recipients in `recipients.txt`, one address per line, and put `GMAIL_ADRESS` and `GMAIL_PASSWORD` in a `.env` file)
+3. **Install dependencies** (then list your recipients in `recipients.txt`, one address per line, and put `GMAIL_ADDRESS` and `GMAIL_PASSWORD` in a `.env` file)
 
    ```bash
    bash setup.sh
@@ -34,4 +34,4 @@ To get started, follow these steps:
 
 ## Daily run
 
-`.github/workflows/daily.yml` sends the digest every day at 7:17 (Paris time) with GitHub Actions. It needs three repository secrets: `RECIPIENTS` (one address per line), `GMAIL_ADRESS` and `GMAIL_PASSWORD`.
+`.github/workflows/daily.yml` sends the digest every day at 7:17 (Paris time) with GitHub Actions. It needs three repository secrets: `RECIPIENTS` (one address per line), `GMAIL_ADDRESS` and `GMAIL_PASSWORD`.

@@ -247,14 +247,14 @@ def get_conversation_content(sent_links):
     articles = get_conversation_articles(sent_links)
     return summarize_all(articles, lambda article: article['link'], get_conversation_summary)
 
-def send_email(recipient_email_adress, subject, content):
-    email_address = os.environ.get("GMAIL_ADRESS")
+def send_email(recipient_email_address, subject, content):
+    email_address = os.environ.get("GMAIL_ADDRESS")
     email_password = os.environ.get("GMAIL_PASSWORD")
 
     msg = EmailMessage()
     msg['Subject'] = subject
     msg['From'] = email_address
-    msg['To'] = recipient_email_adress
+    msg['To'] = recipient_email_address
     msg.set_content(content)
 
     with smtplib.SMTP_SSL('smtp.gmail.com', 465) as smtp:
@@ -262,15 +262,15 @@ def send_email(recipient_email_adress, subject, content):
         smtp.send_message(msg)
         logger.info('Email succesfully sent!')
 
-def get_recipient_email_adresses():
+def get_recipient_email_addresses():
     with open('recipients.txt') as f:
         return [line.strip().rstrip(',') for line in f if line.strip()]
 
 def send_all_emails(subject, content):
-    recipient_email_adresses = get_recipient_email_adresses()
+    recipient_email_addresses = get_recipient_email_addresses()
 
-    for recipient_email_adress in recipient_email_adresses:
-        send_email(recipient_email_adress, subject, content)
+    for recipient_email_address in recipient_email_addresses:
+        send_email(recipient_email_address, subject, content)
 
 def process():
     logger.info(f'Running project on {get_short_today_date()}...')

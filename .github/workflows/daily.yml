@@ -33,7 +33,7 @@ jobs:
           python main.py
         env:
           RECIPIENTS: ${{ secrets.RECIPIENTS }}
-          GMAIL_ADRESS: ${{ secrets.GMAIL_ADRESS }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
       - uses: actions/cache/save@v6
         if: hashFiles('sent_links.txt') != ''
