@@ -17,10 +17,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.14'
-      - run: bash setup.sh
+      - uses: astral-sh/setup-uv@v10.4.2
       # Remembers which articles were already sent
       - uses: actions/cache/restore@v6
         with:
@@ -30,7 +27,7 @@ jobs:
       - name: Send the digest
         run: |
           printf '%s\n' "$RECIPIENTS" > recipients.txt
-          python main.py
+          uv run --locked python main.py
         env:
           RECIPIENTS: ${{ secrets.RECIPIENTS }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}

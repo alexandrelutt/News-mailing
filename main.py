@@ -1,8 +1,10 @@
+import argparse
+import html
 import os
 import re
-import string
 import math
 import nltk
+import numpy as np
 import smtplib
 import requests
 import datetime
@@ -19,32 +21,63 @@ from urllib.request import Request, urlopen
 from email.message import EmailMessage
 from sklearn.feature_extraction.text import TfidfVectorizer
 from nltk.corpus import stopwords
+from nltk.stem.snowball import SnowballStemmer
 
 SENT_LINKS_FILE = 'sent_links.txt'
-CONVERSATION_FEED = 'https://theconversation.com/fr/international/articles.atom'
+
+TWENTY = '20 Minutes'
+TWENTY_URL = 'https://www.20minutes.fr/'
+CONVERSATION = 'The Conversation'
+
+# One article per category. The sources are tried in this order: 20 Minutes first for the news
+# of the day, The Conversation first for the topics where its researchers bring more.
+CATEGORIES = [
+    {'name': 'Monde', 'sources': [TWENTY, CONVERSATION],
+     TWENTY: ['monde'], CONVERSATION: 'international'},
+    {'name': 'Politique et société', 'sources': [TWENTY, CONVERSATION],
+     TWENTY: ['politique', 'societe'], CONVERSATION: 'politique'},
+    {'name': 'Économie', 'sources': [TWENTY, CONVERSATION],
+     TWENTY: ['economie'], CONVERSATION: 'economie'},
+    {'name': 'Santé', 'sources': [CONVERSATION, TWENTY],
+     TWENTY: ['sante'], CONVERSATION: 'sante'},
+    {'name': 'Environnement', 'sources': [CONVERSATION, TWENTY],
+     TWENTY: ['planete'], CONVERSATION: 'environnement'},
+    {'name': 'Sciences', 'sources': [CONVERSATION, TWENTY],
+     TWENTY: ['sciences'], CONVERSATION: 'technologie'},
+]
+NBR_DAYS = 3
+NBR_CANDIDATES = 5 # articles tried per source and category
+# Two articles above this similarity (0 to 1) are about the same story.
+# Measured on real articles: 0.31 to 0.50 for the same story, 0.23 at most otherwise.
+SAME_STORY_THRESHOLD = 0.28
+
 DIGEST_NOTE = ('Extraits des articles originaux. Les passages entre « » sont des propos '
                "ou des titres cités par l'article.")
+# Cookie notices and links to other articles found among the paragraphs
+BOILERPLATE = re.compile(r'(dépôt de|tous les|gestion des) cookies|choix de consentement|^(à|a) lire aussi|^publié le',
+                         re.IGNORECASE)
+# "l'OTAN" -> "OTAN", "qu'il" -> "il"
+ELISION = re.compile(r"\b(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu|quoiqu)'", re.IGNORECASE)
+STEMMER = SnowballStemmer('french')
 ATOM = '{http://www.w3.org/2005/Atom}'
 
-def get_preprocessed(text):
-    text = text.lower()
-    for ponctuation in string.punctuation:
-        text = text.replace(ponctuation, '')
-    return text
+def get_words(text):
+    """Stems of the meaningful French words of a text."""
+    text = ELISION.sub('', text.lower().replace('’', "'"))
+    words = re.findall(r'[^\W_]+', text)
+    ignored = set(stopwords.words('french'))
+    return [STEMMER.stem(word) for word in words if word not in ignored]
 
-def get_lemmatized_tokens(text):
-    text = get_preprocessed(text)
-    words = nltk.word_tokenize(text)
-    return [nltk.stem.WordNetLemmatizer().lemmatize(word) for word in words]
+def get_similarity(article_1, article_2):
+    """Similarity of two articles, based on their titles and first 300 words."""
+    texts = [a['title'] + ' ' + ' '.join(a['text'].split()[:300]) for a in (article_1, article_2)]
+    X = TfidfVectorizer(tokenizer=get_words, token_pattern=None, use_idf=False, sublinear_tf=True).fit_transform(texts)
+    return (X[0] @ X[1].T).sum()
 
-def get_average_tfid_value(X_i):
-    sum = 0
-    n = 0
-    for j in range(len(X_i)):
-        if X_i[j] != 0:
-            sum += X_i[j]
-            n += 1
-    return sum/n if n else 0
+def get_sentence_weights(X):
+    """How close each sentence is to the whole article (cosine similarity)."""
+    centroid = np.asarray(X.mean(axis=0)).ravel()
+    return (X @ centroid) / np.linalg.norm(centroid)
 
 def get_sentence_treshold(weights, treshold):
     sorted_weights = sorted(weights, reverse=True)
@@ -107,45 +140,38 @@ def has_speaker(text, span, quote):
 
 def get_sentence_infos(text, percentage):
     sentence_list = [text[start:end] for start, end in get_sentence_spans(text)]
-    X = TfidfVectorizer(tokenizer=get_lemmatized_tokens, stop_words=stopwords.words('french')).fit_transform(sentence_list)
-    sentences_tfid_weights = [get_average_tfid_value(X[i].toarray()[0]) for i in range(X.shape[0])]
+    X = TfidfVectorizer(tokenizer=get_words, token_pattern=None).fit_transform(sentence_list)
+    sentences_tfid_weights = list(get_sentence_weights(X))
     sentence_treshold = get_sentence_treshold(sentences_tfid_weights, percentage)
     return sentence_list, X, sentences_tfid_weights, sentence_treshold
 
-def get_article_from_filename(link):
+def is_article_paragraph(paragraph):
+    """Menus, captions and author lines are short or do not end like a sentence."""
+    return (len(paragraph.split()) >= 4
+            and re.search(r'[.!?…:»”")]$', paragraph) is not None
+            and BOILERPLATE.search(paragraph) is None)
+
+def get_article_text(soup):
+    for tag in soup.select('nav, footer, aside, form, figure, script, style, .twitter-tweet'):
+        tag.decompose()
+    container = soup.find('article')
+    if container is None or not container.find('p'):
+        container = soup
+    paragraphs = [' '.join(p.get_text().split()) for p in container.find_all('p')]
+    return '\n'.join(p for p in paragraphs if is_article_paragraph(p))
+
+def get_article(link):
     req = Request(link, headers={'User-Agent': 'XYZ/3.0'})
     webpage = urlopen(req, timeout=10).read()
     soup = BeautifulSoup(webpage, 'html.parser')
 
     title = ' '.join(soup.find_all("title")[0].get_text().split())
+    return title, get_article_text(soup)
+
+def save_text(directory, title, suffix, text):
     filename = re.sub(r'[^\w-]+', '_', title).strip('_')[:80]
-    return filename, title, soup
-
-def save_article(filename, title, link, soup):
-    f = open('articles/' + filename + '.txt', 'w', encoding='utf-8')
-
-    f.writelines(title + '\n')
-    f.writelines(link + '\n\n')
-
-    has_seen_a_lire_aussi = False
-    for data in soup.find_all("p")[2:]:
-        if 'À lire aussi' in data.get_text():
-            has_seen_a_lire_aussi = True
-        if not has_seen_a_lire_aussi:
-            f.writelines(' '.join(data.get_text().split()) + '\n')
-
-    f.close()
-
-def get_and_save_article(link):
-    filename, title, soup = get_article_from_filename(link)
-    save_article(filename, title, link, soup)
-    return title, filename 
-
-def get_raw_text_from(filename):
-    document = open('articles/' + filename + '.txt', 'r', encoding='utf-8')
-    text = document.read()
-    document.close()
-    return text
+    with open(f'{directory}/{filename}{suffix}.txt', 'w', encoding='utf-8') as f:
+        f.write(text)
 
 def get_summary(text, percentage=None):
     if percentage is None:
@@ -193,24 +219,6 @@ def get_summary(text, percentage=None):
         previous = i
     return summary
 
-def save_summary(filename, summary):
-    f = open('summaries/' + filename + '_summarized.txt', 'w', encoding='utf-8')
-    f.writelines(summary)
-    f.close()
-
-def get_summary_from_article(filename, title):
-    text = get_raw_text_from(filename)
-    title = text.split('\n')[0]
-    source = text.split('\n')[1]
-
-    text = '\n'.join(text.split('\n')[3:])
-
-    summary = get_summary(text)
-    summary = title + '\n' + summary + '\n\n' + 'Source : ' + source
-    save_summary(filename, summary)
-
-    return summary
-
 def get_sent_links():
     if not os.path.exists(SENT_LINKS_FILE):
         return []
@@ -221,68 +229,145 @@ def save_sent_links(links):
     with open(SENT_LINKS_FILE, 'w', encoding='utf-8') as f:
         f.write('\n'.join(links[-500:]) + '\n')
 
-def get_links_from_main_url(url, sent_links=(), days=3):
-    page = requests.get(url, timeout=10)
+def get_20minutes_links(page_url):
+    """Links of the recent articles of a page, with their section."""
+    page = requests.get(page_url, timeout=10)
     page.raise_for_status()
     soup = BeautifulSoup(page.text, 'html.parser')
-    oldest = date.today() - datetime.timedelta(days=days)
+    oldest = date.today() - datetime.timedelta(days=NBR_DAYS)
 
     found_dated_link = False
-    links = []
+    links = {}
     for a in soup.find_all('a', href=True):
-        link = urljoin(url, a['href']).split('#')[0].split('?')[0]
-        match = re.search(r'20minutes\.fr/monde/.*?(20\d{6})-', link)
+        link = urljoin(page_url, a['href']).split('#')[0].split('?')[0]
+        match = re.search(r'20minutes\.fr/([\w-]+)/(?:.*/)?\d+-(20\d{6})-', link)
         if not match:
             continue
         try:
-            published = datetime.datetime.strptime(match.group(1), '%Y%m%d').date()
+            published = datetime.datetime.strptime(match.group(2), '%Y%m%d').date()
         except ValueError:
             continue
         found_dated_link = True
-        if re.search(r'-direct(-|$)', link) or link in links or link in sent_links:
-            continue
-        if published >= oldest:
-            links.append(link)
+        if published >= oldest and not re.search(r'-direct(-|$)', link):
+            links[link] = match.group(1)
 
     if not found_dated_link:
         raise RuntimeError('No dated article link found: the site may have changed or blocked the request')
-    return links[:nbr_articles]
+    return links
 
-def get_conversation_articles(sent_links=(), days=3):
-    page = requests.get(CONVERSATION_FEED, timeout=20)
-    page.raise_for_status()
-    entries = ET.fromstring(page.content).findall(ATOM + 'entry')
-    if not entries:
-        raise RuntimeError('The Conversation feed is empty')
-    oldest = date.today() - datetime.timedelta(days=days)
+class TwentyMinutes:
+    def __init__(self):
+        self.front_page = None
 
-    articles = []
-    for entry in entries:
-        link = next((l.get('href') for l in entry.findall(ATOM + 'link')
-                     if l.get('rel', 'alternate') == 'alternate'), None)
-        published = entry.findtext(ATOM + 'published', '')[:10]
-        if not link or not published or link in sent_links:
+    def get_candidates(self, sections):
+        if self.front_page is None:
+            self.front_page = get_20minutes_links(TWENTY_URL + 'actu-generale')
+        links = [link for link, section in self.front_page.items() if section in sections]
+        # The front page may not have enough articles of this category
+        for section in sections:
+            if len(links) >= NBR_CANDIDATES:
+                break
+            try:
+                found = get_20minutes_links(f'{TWENTY_URL}{section}/')
+                links += [link for link, name in found.items() if name == section and link not in links]
+            except Exception as error:
+                logger.warning(f'{TWENTY}: no list of articles for {section} ({type(error).__name__})')
+        return [{'link': link} for link in links]
+
+    def load(self, candidate):
+        title, text = get_article(candidate['link'])
+        return {**candidate, 'title': title, 'text': text, 'authors': '',
+                'source': TWENTY, 'percentage': extraction_percentage}
+
+class Conversation:
+    def get_candidates(self, section):
+        page = requests.get(f'https://theconversation.com/fr/{section}/articles.atom', timeout=20)
+        page.raise_for_status()
+        entries = ET.fromstring(page.content).findall(ATOM + 'entry')
+        if not entries:
+            raise RuntimeError(f'The {section} feed is empty')
+        oldest = date.today() - datetime.timedelta(days=NBR_DAYS)
+
+        candidates = []
+        for entry in entries:
+            link = next((l.get('href') for l in entry.findall(ATOM + 'link')
+                         if l.get('rel', 'alternate') == 'alternate'), None)
+            published = entry.findtext(ATOM + 'published', '')[:10]
+            if link and published and date.fromisoformat(published) >= oldest:
+                authors = [a.findtext(ATOM + 'name', '') for a in entry.findall(ATOM + 'author')]
+                candidates.append({
+                    'link': link,
+                    'title': entry.findtext(ATOM + 'title', '').strip(),
+                    'authors': ' ; '.join(a for a in authors if a),
+                    'html': entry.findtext(ATOM + 'content', ''),
+                })
+        return candidates
+
+    def load(self, candidate):
+        soup = BeautifulSoup(candidate['html'], 'html.parser')
+        for tag in soup.select('figure, .fine-print'):
+            tag.decompose()
+        paragraphs = [' '.join(p.get_text().split()) for p in soup.find_all('p')]
+        text = '\n'.join(p for p in paragraphs if p and not BOILERPLATE.search(p))
+        return {**candidate, 'text': text, 'source': CONVERSATION + ' (CC BY-ND), extraits',
+                'percentage': conversation_percentage}
+
+def select_article(source, candidates, selected, ignored_links):
+    """First candidate that has text and is not about a story already selected."""
+    nbr_without_text = 0
+    for candidate in candidates[:NBR_CANDIDATES]:
+        link = candidate['link']
+        try:
+            article = source.load(candidate)
+            article['summary'] = get_summary(article['text'], article['percentage'])
+        except ValueError:
+            logger.warning(f'No text to summarize in {link}')
+            ignored_links.add(link)
+            nbr_without_text += 1
             continue
-        if date.fromisoformat(published) >= oldest:
-            authors = [a.findtext(ATOM + 'name', '') for a in entry.findall(ATOM + 'author')]
-            articles.append({
-                'link': link,
-                'title': entry.findtext(ATOM + 'title', '').strip(),
-                'authors': ' ; '.join(a for a in authors if a),
-                'html': entry.findtext(ATOM + 'content', ''),
-            })
-    return articles[:nbr_conversation_articles]
+        except Exception:
+            logger.exception(f'Skipping article {link}')
+            nbr_without_text += 1
+            continue
 
-def get_conversation_summary(article):
-    soup = BeautifulSoup(article['html'], 'html.parser')
-    for tag in soup.select('figure, .fine-print'):
-        tag.decompose()
-    paragraphs = [' '.join(p.get_text().split()) for p in soup.find_all('p')]
-    text = '\n'.join(p for p in paragraphs if p and not p.lower().startswith('à lire aussi'))
+        similar = next((other for other in selected if get_similarity(article, other) >= SAME_STORY_THRESHOLD), None)
+        if similar:
+            logger.info(f'Same story ({get_similarity(article, similar):.2f}): skipping {link}, '
+                        f'already have {similar["link"]}')
+            continue
+        return article
 
-    summary = get_summary(text, conversation_percentage)
-    return (article['title'] + '\n' + summary + '\n\nAuteur(s) : ' + article['authors']
-            + '\nSource : The Conversation (CC BY-ND), extraits - ' + article['link'])
+    if nbr_without_text >= 2 and nbr_without_text == len(candidates[:NBR_CANDIDATES]):
+        raise RuntimeError('No article could be read: the site may be blocking the script')
+    return None
+
+def select_articles(sent_links):
+    """One article per category, and the names of the sources that did not work."""
+    sources = {TWENTY: TwentyMinutes(), CONVERSATION: Conversation()}
+    selected, failed = [], []
+    ignored_links = set(sent_links)
+
+    for category in CATEGORIES:
+        for name in category['sources']:
+            try:
+                candidates = [c for c in sources[name].get_candidates(category[name])
+                              if c['link'] not in ignored_links]
+                article = select_article(sources[name], candidates, selected, ignored_links)
+            except Exception:
+                # A broken source must not prevent the other from being used
+                logger.exception(f'{name} unavailable for {category["name"]}')
+                if name not in failed:
+                    failed.append(name)
+                continue
+            if article:
+                article['category'] = category['name']
+                selected.append(article)
+                ignored_links.add(article['link'])
+                logger.info(f'{category["name"]}: {article["link"]}')
+                break
+        else:
+            logger.info(f'{category["name"]}: no new article')
+    return selected, failed
 
 def get_today_date():
     today = date.today()
@@ -302,41 +387,47 @@ def get_subject():
     subject = 'Your (short) daily news - ' + day + ' ' + month + ' ' + year
     return subject
 
-def summarize_20minutes(link):
-    title, filename = get_and_save_article(link)
-    return get_summary_from_article(filename, title)
+def get_plain_article(article):
+    lines = [article['category'].upper(), article['title'], article['summary'], '']
+    if article['authors']:
+        lines.append('Auteur(s) : ' + article['authors'])
+    lines.append('Source : ' + article['source'] + ' - ' + article['link'])
+    return '\n'.join(lines)
 
-def summarize_all(articles, get_link, summarize):
-    summaries = []
-    used_links = []
+def get_html_article(article):
+    paragraphs = ''
+    for paragraph in article['summary'].split('\n'):
+        paragraph = html.escape(paragraph.strip())
+        # Quotations are in italics, in addition to their quotation marks
+        paragraph = re.sub(r'«[^«»]*»', lambda quote: f'<em>{quote.group()}</em>', paragraph)
+        paragraphs += f'<p style="margin:0 0 10px">{paragraph}</p>'
+    credits = html.escape(article['source'])
+    if article['authors']:
+        credits = html.escape(article['authors']) + '<br>' + credits
+    link = html.escape(article['link'])
+    return (f'<p style="font-size:13px;font-weight:bold;color:#a33a00;margin:32px 0 2px">{html.escape(article["category"])}</p>'
+            f'<h2 style="font-size:19px;line-height:1.3;margin:0 0 10px">'
+            f'<a href="{link}" style="color:#0b57a4;text-decoration:none">{html.escape(article["title"])}</a></h2>'
+            f'{paragraphs}<p style="font-size:13px;color:#666666;margin:0">{credits}</p>')
 
-    for article in articles:
-        link = get_link(article)
-        try:
-            summaries.append(summarize(article))
-            used_links.append(link)
-        except ValueError:
-            # No usable text (video, paywall...): remember it so it is not retried
-            logger.warning(f'No text to summarize in {link}')
-            used_links.append(link)
-        except Exception:
-            logger.exception(f'Skipping article {link}')
+def get_email_contents(subject, articles, failed):
+    """The same digest as plain text and as HTML."""
+    warning = 'Source(s) indisponible(s) aujourd\'hui : ' + ', '.join(failed) if failed else ''
 
-    if articles and not used_links:
-        raise RuntimeError('None of the articles could be fetched')
-    if len(articles) > 1 and not summaries:
-        raise RuntimeError('No article had any text: the site may be blocking the script')
-    return summaries, used_links
+    separator = '\n\n' + '-'*72 + '\n\n'
+    plain = separator.join(filter(None, [DIGEST_NOTE, *map(get_plain_article, articles), warning]))
 
-def get_20minutes_content(sent_links):
-    links = get_links_from_main_url('https://www.20minutes.fr/actu-generale', sent_links)
-    return summarize_all(links, lambda link: link, summarize_20minutes)
+    body = (f'<h1 style="font-size:22px;margin:0 0 8px">{html.escape(subject)}</h1>'
+            f'<p style="font-size:13px;color:#666666;margin:0">{DIGEST_NOTE}</p>'
+            + ''.join(map(get_html_article, articles)))
+    if warning:
+        body += f'<p style="margin:28px 0 0;color:#a33a00">{html.escape(warning)}</p>'
+    page = ('<!DOCTYPE html><html lang="fr"><body style="margin:0;padding:16px">'
+            '<div style="max-width:640px;margin:0 auto;font-family:Arial,sans-serif;'
+            f'font-size:16px;line-height:1.5">{body}</div></body></html>')
+    return plain, page
 
-def get_conversation_content(sent_links):
-    articles = get_conversation_articles(sent_links)
-    return summarize_all(articles, lambda article: article['link'], get_conversation_summary)
-
-def send_email(recipient_email_address, subject, content):
+def send_email(recipient_email_address, subject, plain, page):
     email_address = os.environ.get("GMAIL_ADDRESS")
     email_password = os.environ.get("GMAIL_PASSWORD")
 
@@ -344,7 +435,8 @@ def send_email(recipient_email_address, subject, content):
     msg['Subject'] = subject
     msg['From'] = email_address
     msg['To'] = recipient_email_address
-    msg.set_content(content)
+    msg.set_content(plain)
+    msg.add_alternative(page, subtype='html')
 
     with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=30) as smtp:
         smtp.login(email_address, email_password)
@@ -355,14 +447,13 @@ def get_recipient_email_addresses():
     with open('recipients.txt') as f:
         return [line.strip().rstrip(',') for line in f if line.strip()]
 
-def send_all_emails(subject, content):
-    recipient_email_addresses = get_recipient_email_addresses()
+def send_all_emails(recipient_email_addresses, subject, plain, page):
     nbr_failures = 0
 
     # One bad address must not prevent the others from receiving the email
     for i, recipient_email_address in enumerate(recipient_email_addresses, 1):
         try:
-            send_email(recipient_email_address, subject, content)
+            send_email(recipient_email_address, subject, plain, page)
         except smtplib.SMTPAuthenticationError:
             raise RuntimeError('Gmail refused the login: check GMAIL_ADDRESS and GMAIL_PASSWORD') from None
         except Exception as error:
@@ -373,53 +464,58 @@ def send_all_emails(subject, content):
     if nbr_failures == len(recipient_email_addresses):
         raise RuntimeError('No email could be sent')
 
-def check_configuration():
-    missing = [name for name in ('GMAIL_ADDRESS', 'GMAIL_PASSWORD') if not os.environ.get(name)]
+def download_language_data():
+    """Download the NLTK data on the first run."""
+    for path, name in (('corpora/stopwords', 'stopwords'), ('tokenizers/punkt_tab', 'punkt_tab')):
+        try:
+            nltk.data.find(path)
+        except LookupError:
+            if not nltk.download(name, quiet=True):
+                raise RuntimeError(f'Could not download the NLTK data: {name}')
+
+def check_configuration(debug=False):
+    required = ['GMAIL_ADDRESS', 'GMAIL_PASSWORD'] + (['DEBUG_EMAIL'] if debug else [])
+    missing = [name for name in required if not os.environ.get(name)]
     if missing:
         raise RuntimeError('Missing setting(s): ' + ', '.join(missing))
-    if not get_recipient_email_addresses():
+    if not debug and not get_recipient_email_addresses():
         raise RuntimeError('No recipient: check recipients.txt, or the RECIPIENTS secret on GitHub')
     os.makedirs('articles', exist_ok=True)
     os.makedirs('summaries', exist_ok=True)
 
-def process():
+def process(debug=False):
+    """In debug mode, only DEBUG_EMAIL receives the digest and the memory of sent articles is not used."""
     logger.info(f'Running project on {get_short_today_date()}...')
 
-    check_configuration()
+    check_configuration(debug)
+    download_language_data()
+    recipients = [os.environ['DEBUG_EMAIL']] if debug else get_recipient_email_addresses()
 
-    sources = {
-        '20 Minutes': get_20minutes_content,
-        'The Conversation': get_conversation_content,
-    }
-    sent_links = get_sent_links()
-    summaries, used_links, failed = [], [], []
+    sent_links = [] if debug else get_sent_links()
+    articles, failed = select_articles(sent_links)
 
-    # A broken source must not prevent the others from being sent
-    for name, get_source_content in sources.items():
-        try:
-            source_summaries, source_links = get_source_content(sent_links)
-            summaries += source_summaries
-            used_links += source_links
-            logger.info(f'{name}: {len(source_summaries)} article(s)')
-        except Exception:
-            logger.exception(f'Source unavailable: {name}')
-            failed.append(name)
-
-    if failed and not summaries:
-        raise RuntimeError('Nothing to send, unavailable: ' + ', '.join(failed))
-
-    if summaries:
+    if not articles:
         if failed:
-            summaries.append('Source(s) unavailable today: ' + ', '.join(failed))
-        separator = '\n\n' + '-'*72 + '\n\n'
-        send_all_emails(get_subject(), separator.join([DIGEST_NOTE] + summaries))
-    else:
+            raise RuntimeError('Nothing to send, unavailable: ' + ', '.join(failed))
         logger.info('No new article, no email sent')
+        return
 
-    if used_links:
-        save_sent_links(sent_links + used_links)
+    for article in articles:
+        save_text('articles', article['title'], '', f'{article["title"]}\n{article["link"]}\n\n{article["text"]}')
+        save_text('summaries', article['title'], '_summarized', get_plain_article(article))
+
+    subject = ('[TEST] ' if debug else '') + get_subject()
+    send_all_emails(recipients, subject, *get_email_contents(subject, articles, failed))
+
+    if not debug:
+        save_sent_links(sent_links + [article['link'] for article in articles])
 
 if __name__ == "__main__" :
+    parser = argparse.ArgumentParser(description='Send the daily news digest')
+    parser.add_argument('--debug', action='store_true',
+                        help='send the latest articles to DEBUG_EMAIL only, without marking them as sent')
+    args = parser.parse_args()
+
     load_dotenv()
     logging.basicConfig(level=logging.INFO)
 
@@ -432,8 +528,6 @@ if __name__ == "__main__" :
              ]
 
     extraction_percentage = 0.6
-    nbr_articles = 5
     conversation_percentage = 0.15 # share of sentences kept (these articles are long)
-    nbr_conversation_articles = 3
 
-    process()
+    process(debug=args.debug)

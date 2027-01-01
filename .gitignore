@@ -1,6 +1,8 @@
 articles/
 summaries/
 venv/
+.venv/
+__pycache__/
 .DS_Store
 .env
 recipients.txt
