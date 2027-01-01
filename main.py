@@ -51,7 +51,7 @@ NBR_CANDIDATES = 5 # articles tried per source and category
 # Measured on real articles: 0.31 to 0.50 for the same story, 0.23 at most otherwise.
 SAME_STORY_THRESHOLD = 0.28
 
-DIGEST_NOTE = ('Extraits des articles originaux. Les passages entre « » sont des propos '
+DIGEST_NOTE = ('Extraits des articles originaux : certaines phrases sont omises. Les passages entre « » sont des propos '
                "ou des titres cités par l'article.")
 # Cookie notices and links to other articles found among the paragraphs
 BOILERPLATE = re.compile(r'(dépôt de|tous les|gestion des) cookies|choix de consentement|^(à|a) lire aussi|^publié le',
@@ -196,27 +196,34 @@ def get_summary(text, percentage=None):
             unknown_speaker.add(quote)
 
     summary = ''
-    previous = None
-    for i in sorted(picked):
+    ordered = sorted(picked)
+    for position, i in enumerate(ordered):
         start, end = spans[i]
+        previous = ordered[position - 1] if position > 0 else None
+        following = ordered[position + 1] if position + 1 < len(ordered) else None
         sentence = sentence_list[i]
-        follows = previous == i - 1
+        cut_in_quote = False
         for quote in quote_of.get(i, []):
-            opened_before = quote[0] < start
-            closed_after = quote[1] > end
-            if opened_before and not (follows and quote in quote_of.get(previous, [])):
+            continues = quote in quote_of.get(previous, [])
+            if quote[0] < start and not continues:
                 sentence = '« ' + sentence
-            if closed_after and i + 1 not in picked:
+            if quote[1] > end and quote not in quote_of.get(following, []):
                 sentence += ' »'
-        if any(quote[0] < end and quote[1] > start and (quote[1] <= end or i + 1 not in picked)
+            if continues and previous != i - 1:
+                cut_in_quote = True
+        if any(quote[0] < end and quote[1] > start
+               and (quote[1] <= end or quote not in quote_of.get(following, []))
                for quote in unknown_speaker):
             sentence += ' [auteur de la citation non précisé]'
+
+        # Same paragraphs as the article. Cuts are only shown inside a quotation.
         if previous is None:
             summary += '       '
+        elif '\n' in text[spans[previous][1]:start]:
+            summary += '\n       '
         else:
-            summary += ' ' if follows else ' [...]\n       '
+            summary += ' [...] ' if cut_in_quote else ' '
         summary += sentence
-        previous = i
     return summary
 
 def get_sent_links():
