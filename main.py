@@ -1,5 +1,8 @@
 import argparse
+import email
+import email.policy
 import html
+import imaplib
 import os
 import re
 import math
@@ -7,6 +10,7 @@ import nltk
 import numpy as np
 import smtplib
 import requests
+import time
 import datetime
 import xml.etree.ElementTree as ET
 from dotenv import load_dotenv
@@ -19,6 +23,7 @@ from datetime import date
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from email.message import EmailMessage
+from email.utils import formataddr, parseaddr
 from sklearn.feature_extraction.text import TfidfVectorizer
 from nltk.corpus import stopwords
 from nltk.stem.snowball import SnowballStemmer
@@ -59,6 +64,19 @@ BOILERPLATE = re.compile(r'(dépôt de|tous les|gestion des) cookies|choix de co
 # "l'OTAN" -> "OTAN", "qu'il" -> "il"
 ELISION = re.compile(r"\b(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu|quoiqu)'", re.IGNORECASE)
 STEMMER = SnowballStemmer('french')
+months = ['janvier', 'février',
+          'mars', 'avril',
+          'mai', 'juin',
+          'juillet', 'août',
+          'septembre', 'octobre',
+          'novembre', 'décembre'
+         ]
+
+extraction_percentage = 0.6
+conversation_percentage = 0.15 # share of sentences kept (these articles are long)
+
+UNSUBSCRIBE_NOTE = 'Si vous ne souhaitez plus recevoir ce type de mail, répondez simplement STOP.'
+SENDER_NAME = "L'actu d'Alexandre"
 ATOM = '{http://www.w3.org/2005/Atom}'
 
 def get_words(text):
@@ -391,7 +409,7 @@ def get_short_today_date():
 
 def get_subject():
     day, month, year = get_today_date()
-    subject = 'Your (short) daily news - ' + day + ' ' + month + ' ' + year
+    subject = "L'actu du jour - " + ('1er' if day == '1' else day) + ' ' + month + ' ' + year
     return subject
 
 def get_plain_article(article):
@@ -417,18 +435,20 @@ def get_html_article(article):
             f'<a href="{link}" style="color:#0b57a4;text-decoration:none">{html.escape(article["title"])}</a></h2>'
             f'{paragraphs}<p style="font-size:13px;color:#666666;margin:0">{credits}</p>')
 
-def get_email_contents(subject, articles, failed):
+def get_email_contents(subject, articles, failed, note=UNSUBSCRIBE_NOTE):
     """The same digest as plain text and as HTML."""
     warning = 'Source(s) indisponible(s) aujourd\'hui : ' + ', '.join(failed) if failed else ''
 
     separator = '\n\n' + '-'*72 + '\n\n'
-    plain = separator.join(filter(None, [DIGEST_NOTE, *map(get_plain_article, articles), warning]))
+    plain = separator.join(filter(None, [DIGEST_NOTE, *map(get_plain_article, articles), warning, note]))
 
     body = (f'<h1 style="font-size:22px;margin:0 0 8px">{html.escape(subject)}</h1>'
             f'<p style="font-size:13px;color:#666666;margin:0">{DIGEST_NOTE}</p>'
             + ''.join(map(get_html_article, articles)))
     if warning:
         body += f'<p style="margin:28px 0 0;color:#a33a00">{html.escape(warning)}</p>'
+    if note:
+        body += f'<p style="font-size:13px;color:#666666;margin:32px 0 0">{note}</p>'
     page = ('<!DOCTYPE html><html lang="fr"><body style="margin:0;padding:16px">'
             '<div style="max-width:640px;margin:0 auto;font-family:Arial,sans-serif;'
             f'font-size:16px;line-height:1.5">{body}</div></body></html>')
@@ -440,19 +460,91 @@ def send_email(recipient_email_address, subject, plain, page):
 
     msg = EmailMessage()
     msg['Subject'] = subject
-    msg['From'] = email_address
+    msg['From'] = formataddr((SENDER_NAME, email_address))
     msg['To'] = recipient_email_address
     msg.set_content(plain)
-    msg.add_alternative(page, subtype='html')
+    if page:
+        msg.add_alternative(page, subtype='html')
 
     with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=30) as smtp:
         smtp.login(email_address, email_password)
         smtp.send_message(msg)
-        logger.info('Email successfully sent!')
+        logger.info('Email accepted by Gmail')
 
 def get_recipient_email_addresses():
     with open('recipients.txt') as f:
         return [line.strip().rstrip(',') for line in f if line.strip()]
+
+def is_unsubscribe_request(message):
+    """True if the subject is STOP, or if the reply starts with STOP."""
+    request = re.compile(r'\W*(stop|désinscription|désabonnement|unsubscribe)\b', re.IGNORECASE)
+    if request.match(message['Subject'] or ''):
+        return True
+
+    body = message.get_body(('plain', 'html'))
+    if body is None:
+        return False
+    text = body.get_content()
+    if body.get_content_type() == 'text/html':
+        text = BeautifulSoup(text, 'html.parser').get_text('\n')
+
+    # Only the first lines written by the person: the quoted digest also contains the word STOP
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in lines[:3]:
+        if re.match(r'>|-{2,}|_{2,}|(de|from|le|on)\b.*(:|@|écrit|wrote)', line, re.IGNORECASE):
+            return False
+        if request.match(line) and len(line.split()) <= 6:
+            return True
+    return False
+
+def get_gmail_folders(imap):
+    """"All mail" and "Spam": their name depends on the language, but not their flag."""
+    folders = []
+    for line in imap.list()[1]:
+        match = re.match(rb'\((.*?)\) ".*?" (.+)$', line)
+        if match and re.search(rb'\\(All|Junk)\b', match.group(1)):
+            folders.append(match.group(2).decode())
+    return folders or ['INBOX']
+
+def get_unsubscribed(recipient_email_addresses):
+    """Recipients who asked to stop, according to the emails received by GMAIL_ADDRESS."""
+    unsubscribed = set()
+    with imaplib.IMAP4_SSL('imap.gmail.com', timeout=30) as imap:
+        imap.login(os.environ['GMAIL_ADDRESS'], os.environ['GMAIL_PASSWORD'])
+
+        folders = get_gmail_folders(imap)
+        for folder in folders:
+            status, _ = imap.select(folder, readonly=True)
+            if status != 'OK':
+                raise RuntimeError('Could not open a Gmail folder')
+            for address in recipient_email_addresses:
+                if address in unsubscribed:
+                    continue
+                status, data = imap.search(None, 'FROM', f'"{address}"')
+                if status != 'OK':
+                    raise RuntimeError('Could not search the Gmail account')
+                for number in data[0].split():
+                    parts = imap.fetch(number, '(BODY.PEEK[])')[1]
+                    message = email.message_from_bytes(parts[0][1], policy=email.policy.default)
+                    sender = parseaddr(message['From'] or '')[1]
+                    if sender.lower() == address.lower() and is_unsubscribe_request(message):
+                        unsubscribed.add(address)
+                        break
+    return unsubscribed
+
+def remove_unsubscribed(recipient_email_addresses):
+    for attempt in range(3):
+        try:
+            unsubscribed = get_unsubscribed(recipient_email_addresses)
+            break
+        except Exception as error:
+            # The message is not logged, it could contain an address
+            logger.warning(f'Could not read the STOP requests ({type(error).__name__})')
+            time.sleep(5 * attempt)
+    else:
+        raise RuntimeError('STOP requests could not be read: nothing was sent, to respect them')
+    logger.info(f'{len(unsubscribed)} unsubscribed recipient(s) out of {len(recipient_email_addresses)}')
+    return [address for address in recipient_email_addresses if address not in unsubscribed]
 
 def send_all_emails(recipient_email_addresses, subject, plain, page):
     nbr_failures = 0
@@ -496,7 +588,12 @@ def process(debug=False):
 
     check_configuration(debug)
     download_language_data()
-    recipients = [os.environ['DEBUG_EMAIL']] if debug else get_recipient_email_addresses()
+    recipients = remove_unsubscribed(get_recipient_email_addresses())
+    if debug:
+        recipients = [os.environ['DEBUG_EMAIL']]
+    if not recipients:
+        logger.info('Everyone has unsubscribed, no email sent')
+        return
 
     sent_links = [] if debug else get_sent_links()
     articles, failed = select_articles(sent_links)
@@ -525,16 +622,5 @@ if __name__ == "__main__" :
 
     load_dotenv()
     logging.basicConfig(level=logging.INFO)
-
-    months = ['Janvier', 'Février',
-              'Mars', 'Avril',
-              'Mai', 'Juin',
-              'Juillet', 'Août',
-              'Septembre', 'Octobre',
-              'Novembre', 'Décembre'
-             ]
-
-    extraction_percentage = 0.6
-    conversation_percentage = 0.15 # share of sentences kept (these articles are long)
 
     process(debug=args.debug)
