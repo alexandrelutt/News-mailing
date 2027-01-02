@@ -2,12 +2,15 @@ name: Daily news
 on:
   schedule:
     # GitHub sometimes skips a run: only the first one that starts sends the digest
-    - cron: '47 8 * * *'
-      timezone: 'Europe/Paris'
     - cron: '17 9 * * *'
       timezone: 'Europe/Paris'
     - cron: '47 8 * * *' # UTC: 9:47 in winter, 10:47 in summer
   workflow_dispatch:
+    inputs:
+      once_a_day:
+        description: Do nothing if today's digest was already sent
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,7 +34,7 @@ jobs:
       - name: Send the digest
         run: |
           printf '%s\n' "$RECIPIENTS" > recipients.txt
-          uv run --locked python main.py ${{ github.event_name == 'schedule' && '--once-a-day' || '' }}
+          uv run --locked python main.py ${{ (github.event_name == 'schedule' || github.event.inputs.once_a_day == 'true') && '--once-a-day' || '' }}
         env:
           RECIPIENTS: ${{ secrets.RECIPIENTS }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
