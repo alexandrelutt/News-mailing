@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 from bs4 import BeautifulSoup
 from datetime import date
+from zoneinfo import ZoneInfo
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from email.message import EmailMessage
@@ -246,15 +247,22 @@ def get_summary(text, percentage=None):
         summary += sentence
     return summary
 
-def get_sent_links():
+def get_sent_marker():
+    """Line of SENT_LINKS_FILE that says the digest of the day was sent."""
+    return f'# sent on {datetime.datetime.now(ZoneInfo("Europe/Paris")).date()}'
+
+def get_sent_lines():
     if not os.path.exists(SENT_LINKS_FILE):
         return []
     with open(SENT_LINKS_FILE, encoding='utf-8') as f:
         return [line.strip() for line in f if line.strip()]
 
+def get_sent_links():
+    return [line for line in get_sent_lines() if not line.startswith('#')]
+
 def save_sent_links(links):
     with open(SENT_LINKS_FILE, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(links[-500:]) + '\n')
+        f.write('\n'.join(links[-500:] + [get_sent_marker()]) + '\n')
 
 def get_20minutes_links(page_url):
     """Links of the recent articles of a page, with their section."""
@@ -585,9 +593,12 @@ def check_configuration(debug=False):
     os.makedirs('articles', exist_ok=True)
     os.makedirs('summaries', exist_ok=True)
 
-def process(debug=False):
+def process(debug=False, once_a_day=False):
     """In debug mode, only DEBUG_EMAIL receives the digest and the memory of sent articles is not used."""
     logger.info(f'Running project on {get_short_today_date()}...')
+    if once_a_day and get_sent_marker() in get_sent_lines():
+        logger.info('The digest of the day was already sent')
+        return
 
     check_configuration(debug)
     download_language_data()
@@ -621,9 +632,11 @@ if __name__ == "__main__" :
     parser = argparse.ArgumentParser(description='Send the daily news digest')
     parser.add_argument('--debug', action='store_true',
                         help='send the latest articles to DEBUG_EMAIL only, without marking them as sent')
+    parser.add_argument('--once-a-day', action='store_true',
+                        help='do nothing if the digest of the day was already sent')
     args = parser.parse_args()
 
     load_dotenv()
     logging.basicConfig(level=logging.INFO)
 
-    process(debug=args.debug)
+    process(debug=args.debug, once_a_day=args.once_a_day)

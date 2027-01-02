@@ -40,7 +40,7 @@ Only `DEBUG_EMAIL` receives the digest. Articles that were already sent are incl
 
 ## Daily run
 
-`.github/workflows/daily.yml` sends the digest every day at 9:00 (Paris time) with GitHub Actions. It needs three repository secrets: `RECIPIENTS` (one address per line), `GMAIL_ADDRESS` and `GMAIL_PASSWORD`.
+`.github/workflows/daily.yml` sends the digest every morning around 9:00 (Paris time) with GitHub Actions. GitHub sometimes skips a scheduled run, so there are three start times; `--once-a-day` makes sure that only one of them sends the digest. It needs three repository secrets: `RECIPIENTS` (one address per line), `GMAIL_ADDRESS` and `GMAIL_PASSWORD`.
 
 To add or remove someone, edit `recipients.txt`, then update the secret:
 
